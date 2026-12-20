@@ -317,6 +317,7 @@ class SlateResult:
     n_players: int
     games: list[dict] = field(default_factory=list)
     skipped_games: list[dict] = field(default_factory=list)
+    carried_games: list[dict] = field(default_factory=list)
     store_path: Optional[str] = None
 
 
@@ -358,8 +359,18 @@ def precompute_slate(
     event_ids: Optional[list[str]] = None,
     exclude_qbs: bool = False,
     qb_exclusions_path: Path | str | None = DEFAULT_QB_EXCLUSIONS,
+    carry_forward: bool = True,
+    now: Optional[datetime] = None,
 ) -> SlateResult:
     """Run the full slate precompute and write a combined projections store.
+
+    ``carry_forward`` (default on): once a game kicks off, The Odds API stops
+    listing it, so a later refresh in the same week can no longer price its
+    players. Rather than letting them vanish from the apps, we copy their records
+    from the week's previous ``latest.json`` into the new snapshot (flagged with
+    ``carried_forward_from``). Only games that have already started (commence time
+    <= ``now``) and fall inside the slate window are carried. Skipped when
+    ``event_ids`` is given, since that is an explicit subset run.
 
     ``event_ids`` optionally restricts to specific games (else all events in the
     commence window are used). ``force_refresh`` bypasses the odds cache (spends
@@ -482,6 +493,18 @@ def precompute_slate(
             }
         )
 
+    carried_games: list[dict] = []
+    if carry_forward and not event_ids:
+        carried_games = _carry_forward_started_games(
+            players_out,
+            processed_event_ids={g["event_id"] for g in games_report},
+            week_label=week_label,
+            store_dir=store_dir,
+            commence_from=commence_from,
+            commence_to=commence_to,
+            now=now or datetime.now(timezone.utc),
+        )
+
     generated_at = datetime.now(timezone.utc).isoformat()
     snapshot_id = _snapshot_id(generated_at)
     store = {
@@ -498,6 +521,7 @@ def precompute_slate(
         "seed": seed,
         "games": games_report,
         "skipped_games": skipped_games,
+        "carried_games": carried_games,
         "players": players_out,
     }
 
@@ -513,8 +537,62 @@ def precompute_slate(
         n_players=len(players_out),
         games=games_report,
         skipped_games=skipped_games,
+        carried_games=carried_games,
         store_path=str(store_path),
     )
+
+
+def _carry_forward_started_games(
+    players_out: dict[str, dict],
+    *,
+    processed_event_ids: set[str],
+    week_label: str,
+    store_dir: Path | str,
+    commence_from: Optional[datetime],
+    commence_to: Optional[datetime],
+    now: datetime,
+) -> list[dict]:
+    """Copy already-started games' players from the week's previous snapshot.
+
+    Mutates ``players_out`` in place and returns a report of the carried games.
+    Records are copied verbatim (same distribution as the last pre-game pull), so
+    the apps keep showing a played game's final pre-kickoff projection. Each
+    carried record gets ``carried_forward_from`` = the snapshot that actually
+    priced it (preserved across repeated carries).
+    """
+    prev_path = Path(store_dir) / _slug(week_label) / "latest.json"
+    if not prev_path.exists():
+        return []
+    prev = json.loads(prev_path.read_text())
+    prev_id = prev.get("snapshot_id")
+
+    carried: dict[str, dict] = {}
+    for name, rec in prev.get("players", {}).items():
+        eid, ct = rec.get("event_id"), rec.get("commence_time")
+        if not eid or not ct or eid in processed_event_ids or name in players_out:
+            continue
+        dt = datetime.fromisoformat(ct.replace("Z", "+00:00"))
+        if dt > now:
+            continue  # not started yet; it just fell out of the listing
+        if commence_from and dt < commence_from:
+            continue
+        if commence_to and dt > commence_to:
+            continue
+        rec = dict(rec)
+        rec["carried_forward_from"] = rec.get("carried_forward_from") or prev_id
+        players_out[name] = rec
+        g = carried.setdefault(
+            eid,
+            {
+                "event_id": eid,
+                "game": rec.get("game"),
+                "commence_time": ct,
+                "players": 0,
+                "priced_in_snapshot": rec["carried_forward_from"],
+            },
+        )
+        g["players"] += 1
+    return sorted(carried.values(), key=lambda g: g["commence_time"])
 
 
 def _slug(label: str) -> str:

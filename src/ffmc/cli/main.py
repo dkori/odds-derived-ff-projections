@@ -147,6 +147,11 @@ def cmd_slate(args: argparse.Namespace) -> int:
         f"\n[slate] done: {result.n_players} players across {result.n_games} games "
         f"-> {result.store_path}"
     )
+    for cg in result.carried_games:
+        print(
+            f"[slate] carried forward {cg['players']} players from {cg['game']} "
+            f"(already started; last priced in {cg['priced_in_snapshot']})"
+        )
     all_excluded = sorted({q for g in result.games for q in g.get("qbs_excluded", [])})
     if all_excluded:
         print(f"[slate] excluded {len(all_excluded)} QBs: {', '.join(all_excluded)}")
